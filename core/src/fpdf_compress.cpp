@@ -1028,6 +1028,11 @@ class HyperFontOptimize {
       }
     }
 
+    bool hidden_text_unmapped = false;
+    for (uint32_t f : FontFilesShownOutsideCensus(&hidden_text_unmapped))
+      census_unreliable_fontfiles.insert(f);
+    if (hidden_text_unmapped)
+      glyphs_per_fontfile.clear();
     for (uint32_t bad : census_unreliable_fontfiles) {
       glyphs_per_fontfile.erase(bad);
       if (getenv("HYPER_FONT_DEBUG")) {
@@ -1977,6 +1982,139 @@ class HyperFontOptimize {
       }
     }
     return 0;
+  }
+
+  bool ContentShowsText(const CPDF_Stream* st,
+                        const CPDF_Dictionary* inherited_res,
+                        int depth,
+                        std::set<const CPDF_Object*>* seen) const {
+    if (!st || depth > 8 || !seen->insert(st).second)
+      return false;
+    auto acc = pdfium::MakeRetain<CPDF_StreamAcc>(pdfium::WrapRetain(st));
+    acc->LoadAllDataFiltered();
+    const ByteString text(ByteStringView(acc->GetSpan()));
+    if (acc->GetSpan().empty() && st->GetRawSize() > 0)
+      return true;
+    if (text.Find("Tf").has_value() || text.Find("BT").has_value())
+      return true;
+    RetainPtr<const CPDF_Dictionary> d = st->GetDict();
+    RetainPtr<const CPDF_Dictionary> res =
+        d ? d->GetDictFor("Resources") : nullptr;
+    if (!res)
+      res = pdfium::WrapRetain(inherited_res);
+    RetainPtr<const CPDF_Dictionary> xo =
+        res ? res->GetDictFor("XObject") : nullptr;
+    if (!xo)
+      return false;
+    CPDF_DictionaryLocker locker(xo);
+    for (const auto& it : locker) {
+      RetainPtr<const CPDF_Object> o =
+          it.second ? it.second->GetDirect() : nullptr;
+      const CPDF_Stream* f = o ? o->AsStream() : nullptr;
+      if (f && f->GetDict() && f->GetDict()->GetNameFor("Subtype") == "Form" &&
+          ContentShowsText(f, res.Get(), depth + 1, seen))
+        return true;
+    }
+    return false;
+  }
+
+  void FontFilesOf(const CPDF_Dictionary* res,
+                   std::unordered_set<uint32_t>* out,
+                   int depth,
+                   std::set<const CPDF_Object*>* seen) const {
+    if (!res || depth > 8 || !seen->insert(res).second)
+      return;
+    if (RetainPtr<const CPDF_Dictionary> fonts = res->GetDictFor("Font")) {
+      CPDF_DictionaryLocker locker(fonts);
+      for (const auto& it : locker) {
+        RetainPtr<const CPDF_Object> o =
+            it.second ? it.second->GetDirect() : nullptr;
+        FontFileKind kind = kFontFile2_TT;
+        if (const CPDF_Dictionary* f = o ? o->AsDictionary() : nullptr) {
+          if (uint32_t ff = ResolveSubsettableFontFile(f, &kind))
+            out->insert(ff);
+        }
+      }
+    }
+    if (RetainPtr<const CPDF_Dictionary> xo = res->GetDictFor("XObject")) {
+      CPDF_DictionaryLocker locker(xo);
+      for (const auto& it : locker) {
+        RetainPtr<const CPDF_Object> o =
+            it.second ? it.second->GetDirect() : nullptr;
+        const CPDF_Stream* f = o ? o->AsStream() : nullptr;
+        if (f && f->GetDict())
+          FontFilesOf(f->GetDict()->GetDictFor("Resources").Get(), out,
+                      depth + 1, seen);
+      }
+    }
+  }
+
+  std::unordered_set<uint32_t> FontFilesShownOutsideCensus(
+      bool* unmapped) const {
+    std::unordered_set<uint32_t> out;
+    std::set<const CPDF_Object*> res_seen;
+    auto hidden = [&](const CPDF_Stream* content,
+                      const CPDF_Dictionary* own_res) {
+      std::set<const CPDF_Object*> seen;
+      if (!ContentShowsText(content, own_res, 0, &seen))
+        return;
+      if (!own_res) {
+        *unmapped = true;
+        return;
+      }
+      FontFilesOf(own_res, &out, 0, &res_seen);
+    };
+    std::function<void(const CPDF_Dictionary*, int)> scan_dict =
+        [&](const CPDF_Dictionary* d, int depth) {
+          if (!d || depth > 4)
+            return;
+          if (RetainPtr<const CPDF_Array> gs_font = d->GetArrayFor("Font")) {
+            RetainPtr<const CPDF_Dictionary> f = gs_font->GetDictAt(0);
+            FontFileKind kind = kFontFile2_TT;
+            if (uint32_t ff =
+                    f ? ResolveSubsettableFontFile(f.Get(), &kind) : 0)
+              out.insert(ff);
+          }
+          if (RetainPtr<const CPDF_Dictionary> sm = d->GetDictFor("SMask")) {
+            RetainPtr<const CPDF_Stream> g = sm->GetStreamFor("G");
+            if (g && g->GetDict())
+              hidden(g.Get(), g->GetDict()->GetDictFor("Resources").Get());
+          }
+          CPDF_DictionaryLocker locker(d);
+          for (const auto& it : locker) {
+            const CPDF_Dictionary* sub =
+                it.second ? it.second->AsDictionary() : nullptr;
+            if (sub)
+              scan_dict(sub, depth + 1);
+          }
+        };
+    const uint32_t last = doc_->GetLastObjNum();
+    for (uint32_t i = 1; i <= last; ++i) {
+      RetainPtr<const CPDF_Object> obj = doc_->GetIndirectObject(i);
+      if (!obj)
+        continue;
+      const CPDF_Stream* st = obj->AsStream();
+      RetainPtr<const CPDF_Dictionary> d =
+          st ? st->GetDict() : pdfium::WrapRetain(obj->AsDictionary());
+      if (!d)
+        continue;
+      if (st && d->GetIntegerFor("PatternType") == 1)
+        hidden(st, d->GetDictFor("Resources").Get());
+      if (d->GetNameFor("Subtype") == "Type3") {
+        RetainPtr<const CPDF_Dictionary> procs = d->GetDictFor("CharProcs");
+        if (procs) {
+          CPDF_DictionaryLocker locker(procs);
+          for (const auto& it : locker) {
+            RetainPtr<const CPDF_Object> po =
+                it.second ? it.second->GetDirect() : nullptr;
+            if (const CPDF_Stream* ps = po ? po->AsStream() : nullptr)
+              hidden(ps, d->GetDictFor("Resources").Get());
+          }
+        }
+      }
+      scan_dict(d.Get(), 0);
+    }
+    return out;
   }
 
   template <typename Fn>

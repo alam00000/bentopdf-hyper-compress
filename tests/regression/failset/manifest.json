@@ -202,5 +202,35 @@
     "category": "text",
     "presets": "lossless,low,medium,high",
     "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "text-in-tiling-pattern.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "text-in-soft-mask.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "text-in-type3-glyph.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "font-from-graphics-state.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "text-in-type3-form.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
   }
 ]
