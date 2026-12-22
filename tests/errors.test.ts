@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { compress, HyperError } from '../sdk/node/index.js';
-import { hasEngine, imagePdf, prebuiltBin, textPdf } from './helpers.js';
+import { hasEngine, imagePdf, prebuiltBin, richTextPdf, textPdf } from './helpers.js';
 
 const engine = hasEngine();
 const opts = { skip: engine ? false : 'built worker/qpdf not present' };
@@ -53,6 +53,32 @@ test('a correct password decrypts and compresses through the stdin path', opts, 
     }
     const result = await compress({ sourcePath: enc, savePath: out, password: 'user' });
     assert.ok(result.compressedSize > 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a file that opens without a password stays readable', opts, async () => {
+  const { spawnSync } = await import('node:child_process');
+  const dir = mkdtempSync(path.join(tmpdir(), 'hyper-enc-owner-'));
+  try {
+    const plain = path.join(dir, 'plain.pdf');
+    const enc = path.join(dir, 'enc.pdf');
+    const out = path.join(dir, 'out.pdf');
+    writeFileSync(plain, richTextPdf());
+    const qpdf = process.env.HYPER_QPDF ?? prebuiltBin('qpdf');
+    for (const args of [['128', '--use-aes=n'], ['128', '--use-aes=y'], ['256']]) {
+      const label = args.join(' ');
+      const r = spawnSync(qpdf, [
+        '--allow-weak-crypto', '--stream-data=uncompress',
+        '--encrypt', '', 'owner', ...args, '--', plain, enc,
+      ]);
+      assert.equal(r.status, 0, `${label}: ${r.stderr}`);
+      const result = await compress({ sourcePath: enc, savePath: out, preset: 'lossless' });
+      assert.ok(result.compressedSize < result.originalSize, `${label}: not compressed`);
+      const check = spawnSync(qpdf, ['--check', out], { encoding: 'utf8' });
+      assert.equal(check.status, 0, `${label}: ${check.stdout}${check.stderr}`);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

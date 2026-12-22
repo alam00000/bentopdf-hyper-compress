@@ -15,6 +15,7 @@
 #include "core/fpdfapi/parser/cpdf_array.h"
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
 #include "core/fpdfapi/parser/cpdf_document.h"
+#include "core/fpdfapi/parser/cpdf_parser.h"
 #include "core/fpdfapi/parser/cpdf_reference.h"
 #include "core/fpdfapi/parser/cpdf_stream.h"
 #include "core/fxcrt/check.h"
@@ -30,7 +31,10 @@ class ObjectTreeTraverser {
     const CPDF_Dictionary* root = document_->GetRoot();
     RetainPtr<const CPDF_Dictionary> info =
         const_cast<CPDF_Document*>(document)->GetInfo();
-    for (const CPDF_Dictionary* top : {root, info.Get()}) {
+    RetainPtr<const CPDF_Dictionary> encrypt =
+        document_->GetParser() ? document_->GetParser()->GetEncryptDict()
+                               : nullptr;
+    for (const CPDF_Dictionary* top : {root, info.Get(), encrypt.Get()}) {
       if (!top || pdfium::Contains(seen_objects_, top)) {
         continue;
       }
