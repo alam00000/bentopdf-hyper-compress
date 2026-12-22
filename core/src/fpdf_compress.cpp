@@ -7543,6 +7543,7 @@ class HyperObjectDedup {
     int total = 0;
     if (opts_.optimize_resources) {
       total += DedupResources();
+      total += PruneUndrawnResources();
     }
     if (opts_.dedup_objects) {
       total += DedupAllIndirectObjects();
@@ -7551,6 +7552,230 @@ class HyperObjectDedup {
   }
 
  private:
+  static RetainPtr<CPDF_Dictionary> PageResourcesOf(CPDF_Dictionary* page) {
+    CPDF_Dictionary* node = page;
+    for (int i = 0; node && i < 32; ++i) {
+      if (RetainPtr<CPDF_Dictionary> res = node->GetMutableDictFor("Resources"))
+        return res;
+      node = node->GetMutableDictFor("Parent").Get();
+    }
+    return nullptr;
+  }
+
+  struct DrawingText {
+    std::string text;
+    bool unreadable = false;
+    std::set<const CPDF_Object*> visited;
+    std::set<const CPDF_Dictionary*> nested_maps;
+  };
+
+  static void AppendStreamText(const CPDF_Stream* stream, DrawingText* out) {
+    auto acc = pdfium::MakeRetain<CPDF_StreamAcc>(pdfium::WrapRetain(stream));
+    acc->LoadAllDataFiltered();
+    pdfium::span<const uint8_t> data = acc->GetSpan();
+    if (data.empty() && stream->GetRawSize() > 0)
+      out->unreadable = true;
+    out->text.append(reinterpret_cast<const char*>(data.data()), data.size());
+    out->text.push_back('\n');
+  }
+
+  static void AppendResourcesText(const CPDF_Dictionary* res,
+                                  DrawingText* out,
+                                  int depth) {
+    if (!res || depth > 16)
+      return;
+    if (depth > 0) {
+      CPDF_DictionaryLocker locker(res);
+      for (const auto& it : locker) {
+        RetainPtr<const CPDF_Object> o =
+            it.second ? it.second->GetDirect() : nullptr;
+        if (const CPDF_Dictionary* map = o ? o->AsDictionary() : nullptr)
+          out->nested_maps.insert(map);
+      }
+    }
+    if (!out->visited.insert(res).second)
+      return;
+    if (RetainPtr<const CPDF_Dictionary> xobjects =
+            res->GetDictFor("XObject")) {
+      CPDF_DictionaryLocker locker(xobjects);
+      for (const auto& it : locker) {
+        RetainPtr<const CPDF_Object> o =
+            it.second ? it.second->GetDirect() : nullptr;
+        const CPDF_Stream* st = o ? o->AsStream() : nullptr;
+        if (st && st->GetDict() &&
+            st->GetDict()->GetNameFor("Subtype") == "Form")
+          AppendDrawingText(st, out, depth + 1);
+      }
+    }
+    if (RetainPtr<const CPDF_Dictionary> patterns =
+            res->GetDictFor("Pattern")) {
+      CPDF_DictionaryLocker locker(patterns);
+      for (const auto& it : locker) {
+        RetainPtr<const CPDF_Object> o =
+            it.second ? it.second->GetDirect() : nullptr;
+        if (o && o->AsStream())
+          AppendDrawingText(o.Get(), out, depth + 1);
+      }
+    }
+    if (RetainPtr<const CPDF_Dictionary> fonts = res->GetDictFor("Font")) {
+      CPDF_DictionaryLocker locker(fonts);
+      for (const auto& it : locker) {
+        RetainPtr<const CPDF_Object> o =
+            it.second ? it.second->GetDirect() : nullptr;
+        const CPDF_Dictionary* font = o ? o->AsDictionary() : nullptr;
+        if (!font || font->GetNameFor("Subtype") != "Type3")
+          continue;
+        if (RetainPtr<const CPDF_Dictionary> procs =
+                font->GetDictFor("CharProcs"))
+          AppendDrawingText(procs.Get(), out, depth + 1);
+        AppendResourcesText(font->GetDictFor("Resources").Get(), out,
+                            depth + 1);
+      }
+    }
+    if (RetainPtr<const CPDF_Dictionary> states = res->GetDictFor("ExtGState"))
+      AppendDrawingText(states.Get(), out, depth + 1);
+  }
+
+  static void AppendDrawingText(const CPDF_Object* obj,
+                                DrawingText* out,
+                                int depth) {
+    if (!obj || depth > 16)
+      return;
+    RetainPtr<const CPDF_Object> direct = obj->GetDirect();
+    if (!direct || !out->visited.insert(direct.Get()).second)
+      return;
+    if (const CPDF_Stream* st = direct->AsStream()) {
+      AppendStreamText(st, out);
+      if (RetainPtr<const CPDF_Dictionary> d = st->GetDict())
+        AppendResourcesText(d->GetDictFor("Resources").Get(), out, depth + 1);
+    } else if (const CPDF_Array* arr = direct->AsArray()) {
+      CPDF_ArrayLocker locker(arr);
+      for (const auto& el : locker)
+        AppendDrawingText(el.Get(), out, depth + 1);
+    } else if (const CPDF_Dictionary* dict = direct->AsDictionary()) {
+      CPDF_DictionaryLocker locker(dict);
+      for (const auto& it : locker)
+        AppendDrawingText(it.second.Get(), out, depth + 1);
+    }
+  }
+
+  static bool IsNameDelimiter(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+           c == '\0' || c == '/' || c == '[' || c == ']' || c == '(' ||
+           c == ')' || c == '<' || c == '>' || c == '{' || c == '}' || c == '%';
+  }
+
+  static bool HasEscapedName(const std::string& text) {
+    for (size_t i = 0; i < text.size(); ++i) {
+      if (text[i] != '/')
+        continue;
+      for (size_t j = i + 1; j < text.size() && !IsNameDelimiter(text[j]);
+           ++j) {
+        if (text[j] == '#')
+          return true;
+      }
+    }
+    return false;
+  }
+
+  static void CollectNames(const std::string& text,
+                           std::set<std::string>* out) {
+    for (size_t i = 0; i < text.size(); ++i) {
+      if (text[i] != '/')
+        continue;
+      size_t j = i + 1;
+      while (j < text.size() && !IsNameDelimiter(text[j]))
+        ++j;
+      if (j > i + 1)
+        out->insert(text.substr(i + 1, j - i - 1));
+      i = j - 1;
+    }
+  }
+
+  int PruneUndrawnResources() {
+    static const char* const kPrunable[] = {
+        "XObject", "Font", "ExtGState", "ColorSpace", "Pattern", "Shading",
+    };
+    struct MapUse {
+      RetainPtr<CPDF_Dictionary> map;
+      std::set<std::string> names;
+      bool unsafe = false;
+    };
+    std::map<const CPDF_Dictionary*, MapUse> maps;
+    std::set<const CPDF_Dictionary*> nested;
+    const int page_count = doc_->GetPageCount();
+    for (int p = 0; p < page_count; ++p) {
+      RetainPtr<CPDF_Dictionary> page = doc_->GetMutablePageDictionary(p);
+      if (!page)
+        continue;
+      RetainPtr<CPDF_Dictionary> res = PageResourcesOf(page.Get());
+      if (!res)
+        continue;
+      DrawingText dt;
+      AppendDrawingText(page->GetObjectFor("Contents").Get(), &dt, 0);
+      AppendResourcesText(res.Get(), &dt, 0);
+      if (RetainPtr<const CPDF_Array> annots = page->GetArrayFor("Annots")) {
+        CPDF_ArrayLocker locker(annots);
+        for (const auto& a : locker) {
+          RetainPtr<const CPDF_Object> ad = a ? a->GetDirect() : nullptr;
+          const CPDF_Dictionary* annot = ad ? ad->AsDictionary() : nullptr;
+          if (!annot)
+            continue;
+          AppendDrawingText(annot->GetObjectFor("AP").Get(), &dt, 1);
+          dt.text.append(annot->GetByteStringFor("DA").c_str());
+          dt.text.push_back('\n');
+        }
+      }
+      nested.insert(dt.nested_maps.begin(), dt.nested_maps.end());
+      const bool unsafe = dt.unreadable || HasEscapedName(dt.text);
+      std::set<std::string> names;
+      if (!unsafe)
+        CollectNames(dt.text, &names);
+      for (const char* cls : kPrunable) {
+        RetainPtr<CPDF_Dictionary> map = res->GetMutableDictFor(cls);
+        if (!map)
+          continue;
+        MapUse& use = maps[map.Get()];
+        use.map = map;
+        use.unsafe = use.unsafe || unsafe;
+        use.names.insert(names.begin(), names.end());
+      }
+    }
+    if (const CPDF_Dictionary* root = doc_->GetRoot()) {
+      RetainPtr<const CPDF_Dictionary> acro = root->GetDictFor("AcroForm");
+      RetainPtr<const CPDF_Dictionary> form_res =
+          acro ? acro->GetDictFor("DR") : nullptr;
+      if (form_res) {
+        CPDF_DictionaryLocker locker(form_res);
+        for (const auto& it : locker) {
+          RetainPtr<const CPDF_Object> o =
+              it.second ? it.second->GetDirect() : nullptr;
+          if (const CPDF_Dictionary* map = o ? o->AsDictionary() : nullptr)
+            nested.insert(map);
+        }
+      }
+    }
+    int removed = 0;
+    for (auto& kv : maps) {
+      MapUse& use = kv.second;
+      if (use.unsafe || nested.count(kv.first))
+        continue;
+      std::vector<ByteString> keys;
+      {
+        CPDF_DictionaryLocker locker(use.map);
+        for (const auto& it : locker)
+          keys.push_back(it.first);
+      }
+      for (const ByteString& key : keys) {
+        if (use.names.count(key.c_str()) || key == "DefaultGray" ||
+            key == "DefaultRGB" || key == "DefaultCMYK")
+          continue;
+        use.map->RemoveFor(key.AsStringView());
+        ++removed;
+      }
+    }
+    return removed;
+  }
 
   int DedupResources() {
     static const char* const kClasses[] = {
