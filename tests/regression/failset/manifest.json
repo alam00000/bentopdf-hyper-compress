@@ -244,5 +244,11 @@
     "category": "image-heavy",
     "presets": "low,medium,high",
     "reasons": "severe-visual-degradation"
+  },
+  {
+    "file": "pressed-button-text.pdf",
+    "category": "forms",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
   }
 ]

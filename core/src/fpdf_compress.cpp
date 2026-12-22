@@ -1007,22 +1007,25 @@ class HyperFontOptimize {
           RetainPtr<CPDF_Dictionary> ap = annot->GetMutableDictFor("AP");
           if (!ap) continue;
 
-          RetainPtr<CPDF_Stream> n_stream = ap->GetMutableStreamFor("N");
-          if (n_stream) {
-            walk_ap_stream(std::move(n_stream));
-            continue;
-          }
-          RetainPtr<CPDF_Dictionary> n_states = ap->GetMutableDictFor("N");
-          if (!n_states) continue;
-          std::vector<ByteString> state_keys;
-          {
-            CPDF_DictionaryLocker locker(n_states);
-            for (const auto& it : locker) {
-              state_keys.push_back(it.first);
+          for (const char* kind : {"N", "D", "R"}) {
+            RetainPtr<CPDF_Stream> stream = ap->GetMutableStreamFor(kind);
+            if (stream) {
+              walk_ap_stream(std::move(stream));
+              continue;
             }
-          }
-          for (const ByteString& k : state_keys) {
-            walk_ap_stream(n_states->GetMutableStreamFor(k.AsStringView()));
+            RetainPtr<CPDF_Dictionary> states = ap->GetMutableDictFor(kind);
+            if (!states)
+              continue;
+            std::vector<ByteString> state_keys;
+            {
+              CPDF_DictionaryLocker locker(states);
+              for (const auto& it : locker) {
+                state_keys.push_back(it.first);
+              }
+            }
+            for (const ByteString& k : state_keys) {
+              walk_ap_stream(states->GetMutableStreamFor(k.AsStringView()));
+            }
           }
         }
       }
