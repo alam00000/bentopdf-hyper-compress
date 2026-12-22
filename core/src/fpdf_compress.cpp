@@ -1240,6 +1240,20 @@ class HyperFontOptimize {
     }
   }
 
+  static void DropUnusedTables(hb_subset_input_t* input) {
+    hb_set_t* drop = hb_subset_input_set(input, HB_SUBSET_SETS_DROP_TABLE_TAG);
+    for (hb_tag_t tag : {HB_TAG('n', 'a', 'm', 'e'), HB_TAG('O', 'S', '/', '2'),
+                         HB_TAG('G', 'P', 'O', 'S'), HB_TAG('G', 'S', 'U', 'B'),
+                         HB_TAG('G', 'D', 'E', 'F'), HB_TAG('k', 'e', 'r', 'n'),
+                         HB_TAG('h', 'd', 'm', 'x'), HB_TAG('V', 'D', 'M', 'X'),
+                         HB_TAG('L', 'T', 'S', 'H'), HB_TAG('P', 'C', 'L', 'T'),
+                         HB_TAG('D', 'S', 'I', 'G'), HB_TAG('J', 'S', 'T', 'F'),
+                         HB_TAG('B', 'A', 'S', 'E'), HB_TAG('M', 'A', 'T', 'H'),
+                         HB_TAG('m', 'e', 't', 'a')}) {
+      hb_set_add(drop, tag);
+    }
+  }
+
   static DataVector<uint8_t> SubsetFontProgramCompactCid(
       pdfium::span<const uint8_t> orig,
       const std::unordered_set<uint32_t>& glyphs,
@@ -1263,6 +1277,7 @@ class HyperFontOptimize {
       return {};
     }
     hb_subset_input_set_flags(input, HB_SUBSET_FLAGS_NOTDEF_OUTLINE);
+    DropUnusedTables(input);
     hb_set_t* keep = hb_subset_input_glyph_set(input);
     hb_set_add(keep, 0);
     for (uint32_t gid : glyphs)
@@ -1558,6 +1573,8 @@ class HyperFontOptimize {
     hb_subset_input_set_flags(
         input, HB_SUBSET_FLAGS_RETAIN_GIDS | HB_SUBSET_FLAGS_GLYPH_NAMES |
                    HB_SUBSET_FLAGS_NOTDEF_OUTLINE);
+    if (kind == kFontFile2_TT)
+      DropUnusedTables(input);
     if (kind == kFontFile2_TT && HasSymbolCmap(orig)) {
       hb_set_add(hb_subset_input_set(input, HB_SUBSET_SETS_NO_SUBSET_TABLE_TAG),
                  HB_TAG('c', 'm', 'a', 'p'));
