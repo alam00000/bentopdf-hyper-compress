@@ -256,5 +256,11 @@
     "category": "text",
     "presets": "lossless,low,medium,high",
     "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "type3-text-in-soft-mask.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
   }
 ]

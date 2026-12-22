@@ -614,6 +614,7 @@ class HyperFontOptimize {
 
     if (opts_.font_subset) {
       changes += SubsetEmbeddedFonts();
+      changes += SubsetType3Fonts();
     }
     if (opts_.font_dedup_dicts) {
       changes += DedupFontDicts();
@@ -916,6 +917,19 @@ class HyperFontOptimize {
       if (!text_obj) return;
       RetainPtr<CPDF_Font> font = text_obj->GetFont();
       if (!font) return;
+      if (font->AsType3Font()) {
+        const uint32_t t3 = font->GetFontDict()->GetObjNum();
+        if (t3 == 0) {
+          type3_census_unsafe_ = true;
+          return;
+        }
+        auto& codes = type3_codes_[t3];
+        for (uint32_t cc : text_obj->GetCharCodes()) {
+          if (cc != CPDF_Font::kInvalidCharCode)
+            codes.insert(cc);
+        }
+        return;
+      }
       FontFileKind kind = kFontFile2_TT;
       const uint32_t fontfile_objnum =
           ResolveSubsettableFontFile(font->GetFontDict().Get(), &kind);
@@ -2108,8 +2122,7 @@ class HyperFontOptimize {
     }
   }
 
-  std::unordered_set<uint32_t> FontFilesShownOutsideCensus(
-      bool* unmapped) const {
+  std::unordered_set<uint32_t> FontFilesShownOutsideCensus(bool* unmapped) {
     std::unordered_set<uint32_t> out;
     std::set<const CPDF_Object*> res_seen;
     auto hidden = [&](const CPDF_Stream* content,
@@ -2117,6 +2130,7 @@ class HyperFontOptimize {
       std::set<const CPDF_Object*> seen;
       if (!ContentShowsText(content, own_res, 0, &seen))
         return;
+      type3_census_unsafe_ = true;
       if (!own_res) {
         *unmapped = true;
         return;
@@ -2128,6 +2142,7 @@ class HyperFontOptimize {
           if (!d || depth > 4)
             return;
           if (RetainPtr<const CPDF_Array> gs_font = d->GetArrayFor("Font")) {
+            type3_census_unsafe_ = true;
             RetainPtr<const CPDF_Dictionary> f = gs_font->GetDictAt(0);
             FontFileKind kind = kFontFile2_TT;
             if (uint32_t ff =
@@ -2272,10 +2287,89 @@ class HyperFontOptimize {
     }
   }
 
+  std::set<uint32_t> AcroFormFontObjnums() const {
+    std::set<uint32_t> out;
+    const CPDF_Dictionary* root = doc_->GetRoot();
+    RetainPtr<const CPDF_Dictionary> acro =
+        root ? root->GetDictFor("AcroForm") : nullptr;
+    RetainPtr<const CPDF_Dictionary> dr =
+        acro ? acro->GetDictFor("DR") : nullptr;
+    RetainPtr<const CPDF_Dictionary> fonts =
+        dr ? dr->GetDictFor("Font") : nullptr;
+    if (!fonts)
+      return out;
+    CPDF_DictionaryLocker locker(fonts);
+    for (const auto& it : locker) {
+      if (it.second && it.second->IsReference())
+        out.insert(it.second->AsReference()->GetRefObjNum());
+    }
+    return out;
+  }
+
+  int SubsetType3Fonts() {
+    if (type3_census_unsafe_ || type3_codes_.empty())
+      return 0;
+    const std::set<uint32_t> form_fonts = AcroFormFontObjnums();
+    int changed = 0;
+    for (const auto& kv : type3_codes_) {
+      if (form_fonts.count(kv.first))
+        continue;
+      RetainPtr<CPDF_Dictionary> font =
+          ToDictionary(doc_->GetOrParseIndirectObject(kv.first));
+      if (!font || font->GetNameFor("Subtype") != "Type3")
+        continue;
+      RetainPtr<CPDF_Dictionary> procs = font->GetMutableDictFor("CharProcs");
+      RetainPtr<const CPDF_Dictionary> enc = font->GetDictFor("Encoding");
+      RetainPtr<const CPDF_Array> diffs =
+          enc ? enc->GetArrayFor("Differences") : nullptr;
+      if (!procs || !diffs)
+        continue;
+      std::map<uint32_t, ByteString> names;
+      uint32_t code = 0;
+      for (size_t i = 0; i < diffs->size(); ++i) {
+        RetainPtr<const CPDF_Object> el = diffs->GetDirectObjectAt(i);
+        if (!el)
+          continue;
+        if (el->IsNumber()) {
+          code = static_cast<uint32_t>(el->GetInteger());
+        } else if (el->IsName()) {
+          names[code++] = el->GetString();
+        }
+      }
+      std::set<ByteString> keep = {".notdef"};
+      bool complete = true;
+      for (uint32_t cc : kv.second) {
+        auto it = names.find(cc);
+        if (it == names.end()) {
+          complete = false;
+          break;
+        }
+        keep.insert(it->second);
+      }
+      if (!complete)
+        continue;
+      std::vector<ByteString> drop;
+      {
+        CPDF_DictionaryLocker locker(procs);
+        for (const auto& it : locker) {
+          if (!keep.count(it.first))
+            drop.push_back(it.first);
+        }
+      }
+      for (const ByteString& name : drop)
+        procs->RemoveFor(name.AsStringView());
+      if (!drop.empty())
+        ++changed;
+    }
+    return changed;
+  }
+
   CPDF_Document* doc_;
   const CompressOptions& opts_;
 
   std::unordered_set<uint32_t> lifted_cff_objnums_;
+  std::map<uint32_t, std::set<uint32_t>> type3_codes_;
+  bool type3_census_unsafe_ = false;
 };
 
 static RetainPtr<CPDF_Object> HyperIndexedBaseColorSpace(
