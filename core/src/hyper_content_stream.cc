@@ -116,6 +116,12 @@ bool IsColorOperator(std::string_view op) {
          op == "K" || op == "sc" || op == "SC" || op == "scn" || op == "SCN";
 }
 
+bool SetsTextPosition(std::string_view op) {
+  return op == "cm" || op == "Td" || op == "TD" || op == "Tm" || op == "Tc" ||
+         op == "Tw" || op == "Tz" || op == "TL" || op == "Ts" || op == "TJ" ||
+         op == "'" || op == "\"" || op == "Tf";
+}
+
 bool IsPathPaint(std::string_view op) {
   return op == "S" || op == "s" || op == "f" || op == "F" || op == "f*" ||
          op == "B" || op == "B*" || op == "b" || op == "b*" || op == "n";
@@ -527,7 +533,7 @@ bool CompactContent(const uint8_t* data,
         continue;
       case TokenType::kArrayOpen: {
         std::string arr;
-        if (!ReadArray(lx, fmt_coord, &arr)) {
+        if (!ReadArray(lx, CanonicalNumber, &arr)) {
           out->clear();
           return false;
         }
@@ -563,11 +569,14 @@ bool CompactContent(const uint8_t* data,
     }
 
     const bool color = IsColorOperator(op);
+    const bool exact = SetsTextPosition(op);
     std::vector<std::string> f;
     f.reserve(operands.size());
     for (const Operand& o : operands) {
       if (o.kind == OpndKind::kNumber)
-        f.push_back(color ? fmt_color(o.text) : fmt_coord(o.text));
+        f.push_back(color   ? fmt_color(o.text)
+                    : exact ? CanonicalNumber(o.text)
+                            : fmt_coord(o.text));
       else
         f.push_back(o.text);
     }

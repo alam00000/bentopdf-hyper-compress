@@ -195,7 +195,7 @@ Both are on in every preset and both are lossless. `subsetFonts` keeps only the 
 
 ### contentPrecision
 
-How many significant digits Hyper keeps for numbers when it rewrites page content compactly, 0 to 8, default 6. 0 keeps every value exactly. 3 to 8 round coordinates to that many digits (always keeping at least 3 decimals, so no value moves by more than 0.0005 units) and colours to 3 decimals. Ignored when `lossless` is on.
+How many significant digits Hyper keeps for numbers when it rewrites page content compactly, 0 to 8, default 6. 0 keeps every value exactly. 3 to 8 round coordinates to that many digits (always keeping at least 3 decimals, so no value moves by more than 0.0005 units) and colours to 3 decimals. Text positions and transformation matrices keep every digit, because text extraction uses the gaps between characters to find the words. Ignored when `lossless` is on.
 
 ### brotli
 
