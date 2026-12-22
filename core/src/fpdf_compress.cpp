@@ -4524,10 +4524,12 @@ class HyperImageRewrite {
     return HyperEmitLosslessFlate(image, bm, gray);
   }
 
-  RetainPtr<const CPDF_Object> HyperResampleSMask(
-      const CPDF_Object* smask_ref,
-      int base_src_w, int base_src_h,
-      int base_target_w, int base_target_h) {
+  RetainPtr<const CPDF_Object> HyperResampleSMask(const CPDF_Object* smask_ref,
+                                                  int base_src_w,
+                                                  int base_src_h,
+                                                  int base_target_w,
+                                                  int base_target_h,
+                                                  bool same_size = false) {
     if (!smask_ref || !smask_ref->IsReference() || base_src_w < 1 ||
         base_src_h < 1)
       return nullptr;
@@ -4553,7 +4555,7 @@ class HyperImageRewrite {
     const int th = std::max(
         1, static_cast<int>(std::lround(static_cast<double>(mh) *
                                         base_target_h / base_src_h)));
-    if (tw >= mw || th >= mh)
+    if (same_size ? (tw != mw || th != mh) : (tw >= mw || th >= mh))
       return nullptr;
 
     auto tmp_img = pdfium::MakeRetain<CPDF_Image>(
@@ -4568,7 +4570,9 @@ class HyperImageRewrite {
     if (realized->GetBPP() != 8)
       return nullptr;
     RetainPtr<CFX_DIBitmap> scaled =
-        realized->StretchTo(tw, th, FXDIB_ResampleOptions(), nullptr);
+        same_size
+            ? realized
+            : realized->StretchTo(tw, th, FXDIB_ResampleOptions(), nullptr);
     if (!scaled || scaled->GetBPP() != 8)
       return nullptr;
 
@@ -4583,7 +4587,9 @@ class HyperImageRewrite {
     const size_t orig_stored = mstream->GetRawSize();
     uint8_t* jbuf = nullptr;
     size_t jlen = 0;
-    const int q = opts_.image_quality > 0 ? opts_.image_quality : 75;
+    int q = opts_.image_quality > 0 ? opts_.image_quality : 75;
+    if (same_size)
+      q = std::max(q, 75);
 
     DataVector<uint8_t> flate;
     auto deflate_mask = [&flate, &raw] {
@@ -4600,7 +4606,8 @@ class HyperImageRewrite {
                                         0, &jbuf, &jlen);
     if (flate_thread.joinable()) flate_thread.join();
     const bool use_jpeg = jok && jbuf && jlen > 0 &&
-                          (flate.empty() || jlen < flate.size());
+                          (flate.empty() || (same_size ? jlen * 2 < flate.size()
+                                                       : jlen < flate.size()));
     DataVector<uint8_t> payload;
     if (use_jpeg) {
       payload.assign(jbuf, jbuf + jlen);
@@ -5106,6 +5113,14 @@ class HyperImageRewrite {
               preserved_smask_ref.Get(), src_w * reduce, src_h * reduce,
               target_w, target_h)) {
         preserved_smask_ref = std::move(resampled);
+      }
+    } else if (!needs_resize && !was_clipped && preserved_smask_ref &&
+               opts_.image_quality > 0 &&
+               opts_.image_encoding == HYPERC_IMAGE_ENCODING_AUTO) {
+      if (RetainPtr<const CPDF_Object> stored = HyperResampleSMask(
+              preserved_smask_ref.Get(), src_w * reduce, src_h * reduce,
+              src_w * reduce, src_h * reduce, true)) {
+        preserved_smask_ref = std::move(stored);
       }
     }
     if (needs_grayscale) {
