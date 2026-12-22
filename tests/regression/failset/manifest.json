@@ -196,5 +196,11 @@
     "category": "mixed",
     "presets": "lossless,low,medium,high",
     "reasons": "run-failed (hang)"
+  },
+  {
+    "file": "short-cid-to-gid-map.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
   }
 ]

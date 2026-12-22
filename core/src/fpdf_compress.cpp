@@ -1369,10 +1369,11 @@ class HyperFontOptimize {
           const uint32_t og = (uint32_t(old_map[cid * 2]) << 8) |
                               old_map[cid * 2 + 1];
           if (og && old_to_new.count(og)) {
-            max_cid = std::max(max_cid, static_cast<uint32_t>(cid));
             any = true;
           }
         }
+        if (n_cids > 0)
+          max_cid = static_cast<uint32_t>(n_cids - 1);
       }
       if (!any)
         return false;
