@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <thread>
 #include <utility>
 
@@ -175,6 +176,141 @@ bool ReadDictRaw(Lexer& lx, size_t open_begin, std::string* out) {
     }
   }
   return false;
+}
+
+bool ReadInlineImage(Lexer& lx, size_t bi_begin, std::string* out) {
+  std::map<std::string, std::string> dict;
+  Token t;
+  std::string key;
+  bool have_key = false;
+  for (;;) {
+    if (!lx.Next(&t))
+      return false;
+    const std::string_view text = lx.Text(t);
+    if (!have_key) {
+      if (t.type == TokenType::kKeyword && text == "ID")
+        break;
+      if (t.type != TokenType::kName)
+        return false;
+      key = DecodeName(text);
+      have_key = true;
+      continue;
+    }
+    std::string value;
+    if (t.type == TokenType::kArrayOpen) {
+      if (!ReadArray(
+              lx, [](std::string_view v) { return std::string(v); }, &value))
+        return false;
+    } else if (t.type == TokenType::kDictOpen) {
+      if (!ReadDictRaw(lx, t.begin, &value))
+        return false;
+    } else if (t.type == TokenType::kKeyword) {
+      if (text != "true" && text != "false" && text != "null")
+        return false;
+      value = std::string(text);
+    } else if (t.type == TokenType::kNumber || t.type == TokenType::kName ||
+               t.type == TokenType::kLitString ||
+               t.type == TokenType::kHexString) {
+      value = std::string(text);
+    } else {
+      return false;
+    }
+    dict[key] = value;
+    have_key = false;
+  }
+  auto get = [&](const char* a, const char* b) -> std::string {
+    auto it = dict.find(a);
+    if (it == dict.end())
+      it = dict.find(b);
+    return it == dict.end() ? std::string() : it->second;
+  };
+  auto to_int = [](const std::string& v) -> long long {
+    if (v.empty() || v.size() > 9)
+      return -1;
+    long long n = 0;
+    for (char c : v) {
+      if (!IsDigit(c))
+        return -1;
+      n = n * 10 + (c - '0');
+    }
+    return n;
+  };
+  std::string filter = get("F", "Filter");
+  if (!filter.empty() && filter[0] == '[') {
+    size_t a = filter.find('/');
+    if (a == std::string::npos) {
+      filter.clear();
+    } else {
+      size_t b = a + 1;
+      while (b < filter.size() && IsRegular(filter[b]))
+        ++b;
+      filter = filter.substr(a, b - a);
+    }
+  }
+  const uint8_t* data = lx.data();
+  const size_t size = lx.size();
+  size_t start = lx.pos();
+  if (start >= size || !IsWhitespace(data[start]))
+    return false;
+  ++start;
+  size_t end = 0;
+  if (filter.empty()) {
+    const bool mask = get("IM", "ImageMask") == "true";
+    const long long w = to_int(get("W", "Width"));
+    const long long h = to_int(get("H", "Height"));
+    long long bpc = mask ? 1 : to_int(get("BPC", "BitsPerComponent"));
+    const std::string cs = get("CS", "ColorSpace");
+    int ncomp = 0;
+    if (mask) {
+      ncomp = 1;
+    } else if (cs == "/G" || cs == "/DeviceGray") {
+      ncomp = 1;
+    } else if (cs == "/RGB" || cs == "/DeviceRGB") {
+      ncomp = 3;
+    } else if (cs == "/CMYK" || cs == "/DeviceCMYK") {
+      ncomp = 4;
+    } else if (cs.rfind("[/I ", 0) == 0 || cs.rfind("[/Indexed ", 0) == 0) {
+      ncomp = 1;
+    }
+    if (w <= 0 || h <= 0 || ncomp == 0 ||
+        (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16))
+      return false;
+    const unsigned long long len =
+        static_cast<unsigned long long>(h) *
+        ((static_cast<unsigned long long>(w) * ncomp * bpc + 7) / 8);
+    if (len > size - start)
+      return false;
+    end = start + static_cast<size_t>(len);
+  } else if (filter == "/A85" || filter == "/ASCII85Decode") {
+    for (size_t i = start; i + 1 < size; ++i) {
+      if (data[i] == '~' && data[i + 1] == '>') {
+        end = i + 2;
+        break;
+      }
+    }
+  } else if (filter == "/AHx" || filter == "/ASCIIHexDecode") {
+    for (size_t i = start; i < size; ++i) {
+      if (data[i] == '>') {
+        end = i + 1;
+        break;
+      }
+    }
+  } else {
+    return false;
+  }
+  if (end == 0)
+    return false;
+  size_t ei = end;
+  while (ei < size && IsWhitespace(data[ei]))
+    ++ei;
+  if (ei + 2 > size || data[ei] != 'E' || data[ei + 1] != 'I')
+    return false;
+  if (ei + 2 < size && IsRegular(data[ei + 2]))
+    return false;
+  out->assign(reinterpret_cast<const char*>(data) + bi_begin,
+              ei + 2 - bi_begin);
+  lx.set_pos(ei + 2);
+  return true;
 }
 
 bool ReadArray(Lexer& lx,
@@ -561,6 +697,17 @@ bool CompactContent(const uint8_t* data,
     const std::string_view op = lx.Text(t);
     if (op == "true" || op == "false" || op == "null" || IsNumericLike(op)) {
       operands.push_back({OpndKind::kOther, std::string(op)});
+      continue;
+    }
+    if (op == "BI" && operands.empty()) {
+      std::string raw;
+      if (!ReadInlineImage(lx, t.begin, &raw)) {
+        out->clear();
+        return false;
+      }
+      flush_pending();
+      out->append(raw);
+      out->push_back('\n');
       continue;
     }
     if (op == "BI" || op == "ID" || op == "EI") {
