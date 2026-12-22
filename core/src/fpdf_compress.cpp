@@ -3594,7 +3594,8 @@ bool HyperImageSourceIsRawRecompressible(const RetainPtr<CPDF_Image>& image) {
   if (!d)
     return false;
 
-  if (d->GetIntegerFor("BitsPerComponent", 0) != 8)
+  const int bpc = d->GetIntegerFor("BitsPerComponent", 0);
+  if (bpc != 8 && bpc != 16)
     return false;
   if (d->GetBooleanFor("ImageMask", false))
     return false;
