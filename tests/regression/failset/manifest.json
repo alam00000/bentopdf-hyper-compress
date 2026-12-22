@@ -238,5 +238,11 @@
     "category": "mixed",
     "presets": "lossless,low,medium,high",
     "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "calibrated-images.pdf",
+    "category": "image-heavy",
+    "presets": "low,medium,high",
+    "reasons": "severe-visual-degradation"
   }
 ]

@@ -3790,6 +3790,7 @@ class HyperImageRewrite {
     ResolveAllJpx();
 
     FinaliseJbig2Batch();
+    RestoreCalibratedSpaces();
     return rewrites;
   }
 
@@ -4541,6 +4542,26 @@ class HyperImageRewrite {
         opts_.image_grayscale != 0 ||
         opts_.image_color_target == HYPERC_COLOR_TARGET_GRAY;
 
+    bool calibrated = false;
+    {
+      RetainPtr<const CPDF_Object> cs =
+          img_dict ? img_dict->GetDirectObjectFor("ColorSpace") : nullptr;
+      ByteString family;
+      if (cs && cs->IsName()) {
+        family = cs->GetString();
+      } else if (const CPDF_Array* arr = cs ? cs->AsArray() : nullptr) {
+        RetainPtr<const CPDF_Object> head = arr->GetDirectObjectAt(0);
+        if (head && head->IsName())
+          family = head->GetString();
+      }
+      if (family == "Lab")
+        return false;
+      if (family == "CalRGB" || family == "CalGray") {
+        calibrated = true;
+        calibrated_spaces_.try_emplace(image_objnum, cs->Clone());
+      }
+    }
+
     RetainPtr<const CPDF_Object> preserved_smask_ref;
     RetainPtr<const CPDF_Object> preserved_mask_ref;
     if (img_dict) {
@@ -5096,7 +5117,7 @@ class HyperImageRewrite {
         }
 
         std::unique_ptr<HyperJpxAsync> jpx_job;
-        if (opts_.image_prefer_jpx)
+        if (opts_.image_prefer_jpx && !calibrated)
           jpx_job = std::make_unique<HyperJpxAsync>(final_bitmap,
                                                     opts_.image_quality, threads);
         emitted = HyperEmitJpeg(doc_, image, final_bitmap, opts_.image_quality,
@@ -5160,6 +5181,77 @@ class HyperImageRewrite {
     RetainPtr<const CPDF_Object> mask;
   };
   std::deque<PendingJpx> pending_jpx_;
+
+  std::map<uint32_t, RetainPtr<CPDF_Object>> calibrated_spaces_;
+
+  RetainPtr<CPDF_Array> CalRgbForCalGray(const CPDF_Array* cal_gray) {
+    RetainPtr<const CPDF_Dictionary> params =
+        cal_gray->size() > 1 ? cal_gray->GetDictAt(1) : nullptr;
+    RetainPtr<const CPDF_Array> wp =
+        params ? params->GetArrayFor("WhitePoint") : nullptr;
+    if (!wp || wp->size() != 3)
+      return nullptr;
+    const float gamma =
+        params->KeyExist("Gamma") ? params->GetFloatFor("Gamma") : 1.0f;
+    auto out = doc_->New<CPDF_Array>();
+    out->AppendNew<CPDF_Name>("CalRGB");
+    auto d = out->AppendNew<CPDF_Dictionary>();
+    d->SetFor("WhitePoint", wp->Clone());
+    if (RetainPtr<const CPDF_Array> bp = params->GetArrayFor("BlackPoint"))
+      d->SetFor("BlackPoint", bp->Clone());
+    auto g = d->SetNewFor<CPDF_Array>("Gamma");
+    for (int i = 0; i < 3; ++i)
+      g->AppendNew<CPDF_Number>(gamma);
+    static constexpr float kGrayShare[3][3] = {
+        {0.4339f, 0.2126f, 0.0177f},
+        {0.3762f, 0.7152f, 0.1095f},
+        {0.1899f, 0.0722f, 0.8728f},
+    };
+    auto m = d->SetNewFor<CPDF_Array>("Matrix");
+    for (const auto& component : kGrayShare)
+      for (int row = 0; row < 3; ++row)
+        m->AppendNew<CPDF_Number>(wp->GetFloatAt(row) * component[row]);
+    return out;
+  }
+
+  void RestoreCalibratedSpaces() {
+    for (auto& kv : calibrated_spaces_) {
+      RetainPtr<CPDF_Object> obj = doc_->GetOrParseIndirectObject(kv.first);
+      CPDF_Stream* st = obj ? obj->AsMutableStream() : nullptr;
+      RetainPtr<CPDF_Dictionary> d = st ? st->GetMutableDict() : nullptr;
+      if (!d)
+        continue;
+      const CPDF_Array* orig = kv.second->AsArray();
+      if (!orig || orig->size() < 1)
+        continue;
+      const bool cal_rgb = orig->GetByteStringAt(0) == "CalRGB";
+      auto replacement =
+          [&](const ByteString& device) -> RetainPtr<CPDF_Object> {
+        if (cal_rgb)
+          return device == "DeviceRGB" ? kv.second->Clone() : nullptr;
+        if (device == "DeviceGray")
+          return kv.second->Clone();
+        if (device == "DeviceRGB")
+          return CalRgbForCalGray(orig);
+        return nullptr;
+      };
+      RetainPtr<CPDF_Object> cs = d->GetMutableDirectObjectFor("ColorSpace");
+      if (!cs)
+        continue;
+      if (cs->IsName()) {
+        if (RetainPtr<CPDF_Object> r = replacement(cs->GetString()))
+          d->SetFor("ColorSpace", std::move(r));
+      } else if (CPDF_Array* arr = cs->AsMutableArray()) {
+        if (arr->size() >= 2 && arr->GetByteStringAt(0) == "Indexed") {
+          RetainPtr<const CPDF_Object> base = arr->GetDirectObjectAt(1);
+          if (base && base->IsName()) {
+            if (RetainPtr<CPDF_Object> r = replacement(base->GetString()))
+              arr->SetAt(1, std::move(r));
+          }
+        }
+      }
+    }
+  }
 
   static constexpr size_t kMaxPendingJpx = 2;
 
