@@ -1499,10 +1499,24 @@ class HyperFontOptimize {
     return u16(static_cast<size_t>(charstrings_off));
   }
 
+  static FontFileKind SniffFontFileKind(pdfium::span<const uint8_t> data,
+                                        FontFileKind declared) {
+    if (data.size() < 12)
+      return declared;
+    const uint32_t tag = (uint32_t(data[0]) << 24) | (uint32_t(data[1]) << 16) |
+                         (uint32_t(data[2]) << 8) | data[3];
+    if (tag == 0x00010000 || tag == 0x74727565)
+      return kFontFile2_TT;
+    if (tag == 0x4F54544F)
+      return kFontFile3_OpenType;
+    return declared;
+  }
+
   static DataVector<uint8_t> SubsetFontProgram(
       pdfium::span<const uint8_t> orig,
       const std::unordered_set<uint32_t>& glyphs,
-      FontFileKind kind) {
+      FontFileKind declared_kind) {
+    const FontFileKind kind = SniffFontFileKind(orig, declared_kind);
 
     hb_blob_t* in_blob = nullptr;
     hb_face_t* in_face = nullptr;
