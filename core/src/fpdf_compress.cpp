@@ -1558,6 +1558,10 @@ class HyperFontOptimize {
     hb_subset_input_set_flags(
         input, HB_SUBSET_FLAGS_RETAIN_GIDS | HB_SUBSET_FLAGS_GLYPH_NAMES |
                    HB_SUBSET_FLAGS_NOTDEF_OUTLINE);
+    if (kind == kFontFile2_TT && HasSymbolCmap(orig)) {
+      hb_set_add(hb_subset_input_set(input, HB_SUBSET_SETS_NO_SUBSET_TABLE_TAG),
+                 HB_TAG('c', 'm', 'a', 'p'));
+    }
     hb_set_t* keep = hb_subset_input_glyph_set(input);
     hb_set_add(keep, 0);
     for (uint32_t gid : glyphs) hb_set_add(keep, gid);
@@ -1878,6 +1882,25 @@ class HyperFontOptimize {
     return DataVector<uint8_t>(out.begin(), out.end());
   }
 
+  static bool HasSymbolCmap(pdfium::span<const uint8_t> font) {
+    std::vector<SfntTbl> tables;
+    if (!ReadSfntDir(font, &tables))
+      return false;
+    pdfium::span<const uint8_t> cmap =
+        FindTable(font, tables, HB_TAG('c', 'm', 'a', 'p'));
+    if (cmap.size() < 4)
+      return false;
+    const uint16_t n = Rd16(cmap, 2);
+    for (uint16_t i = 0; i < n; ++i) {
+      const size_t rec = 4 + static_cast<size_t>(i) * 8;
+      if (rec + 8 > cmap.size())
+        return false;
+      if (Rd16(cmap, rec) == 3 && Rd16(cmap, rec + 2) == 0)
+        return true;
+    }
+    return false;
+  }
+
   static DataVector<uint8_t> EnsureTrueTypeUnicodeCmap(
       DataVector<uint8_t> subset, pdfium::span<const uint8_t> orig,
       const std::unordered_set<uint32_t>& keep_gids) {
@@ -1890,6 +1913,8 @@ class HyperFontOptimize {
     if (!sub_cmap.empty() && FindUnicodeSubtable(sub_cmap) != SIZE_MAX) {
       return subset;
     }
+    if (HasSymbolCmap(sub_span))
+      return subset;
 
     std::vector<SfntTbl> orig_tbls;
     if (!ReadSfntDir(orig, &orig_tbls)) return {};

@@ -250,5 +250,11 @@
     "category": "forms",
     "presets": "lossless,low,medium,high",
     "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "symbol-cmap-font.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
   }
 ]
