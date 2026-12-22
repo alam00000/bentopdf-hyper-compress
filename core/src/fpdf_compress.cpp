@@ -7392,7 +7392,7 @@ class HyperObjectDedup {
     if (!obj || !obj->IsDictionary()) return false;
     const CPDF_Dictionary* d = obj->AsDictionary();
     ByteString type = d->GetNameFor("Type");
-    if (type == "Page" || type == "Pages" || type == "Catalog")
+    if (type == "Page" || type == "Pages" || type == "Catalog" || type == "OCG")
       return true;
 
     if (type == "Annot")

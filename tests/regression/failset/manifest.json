@@ -232,5 +232,11 @@
     "category": "text",
     "presets": "lossless,low,medium,high",
     "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "same-name-layers.pdf",
+    "category": "mixed",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
   }
 ]
