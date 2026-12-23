@@ -77,6 +77,26 @@ export function textPdf(text = 'Hyper Compress'): Uint8Array {
   );
 }
 
+export function preciseTextPdf(lines = 60): Uint8Array {
+  let body = '0.12345678 0.23456789 0.34567891 rg\n';
+  for (let i = 0; i < lines; i++) {
+    body += `q 1.0000012 0 0 1.0000012 0 0 cm 40.1234567 ${700 - i * 10}.7654321 300 2 re f Q\n` +
+      `BT /F1 10.6666667 Tf 0.0123456 Tc 1 0 0 1 40.1234567 ${700 - i * 10}.7654321 Tm (p) Tj ` +
+      `6.6512756 0 Td (r) Tj 4.0722656 0 Td [(o) -12.3456789 (file)] TJ ET\n`;
+  }
+  return buildPdf(
+    [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] ' +
+        '/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+      `<< /Length ${body.length} >>\nstream\n${body}\nendstream`,
+      '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    ],
+    1,
+  );
+}
+
 export function richTextPdf(lines = 400): Uint8Array {
   let body = '';
   for (let i = 0; i < lines; i++) {

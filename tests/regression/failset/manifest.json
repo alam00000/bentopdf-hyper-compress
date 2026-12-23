@@ -196,5 +196,77 @@
     "category": "mixed",
     "presets": "lossless,low,medium,high",
     "reasons": "run-failed (hang)"
+  },
+  {
+    "file": "short-cid-to-gid-map.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "text-in-tiling-pattern.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "text-in-soft-mask.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "text-in-type3-glyph.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "font-from-graphics-state.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "text-in-type3-form.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "same-name-layers.pdf",
+    "category": "mixed",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "calibrated-images.pdf",
+    "category": "image-heavy",
+    "presets": "low,medium,high",
+    "reasons": "severe-visual-degradation"
+  },
+  {
+    "file": "pressed-button-text.pdf",
+    "category": "forms",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "symbol-cmap-font.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "type3-text-in-soft-mask.pdf",
+    "category": "text",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
+  },
+  {
+    "file": "default-color-space.pdf",
+    "category": "mixed",
+    "presets": "lossless,low,medium,high",
+    "reasons": "lossless-altered-pixels,severe-visual-degradation"
   }
 ]

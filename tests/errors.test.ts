@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { compress, HyperError } from '../sdk/node/index.js';
-import { hasEngine, imagePdf, prebuiltBin, richTextPdf, textPdf } from './helpers.js';
+import { hasEngine, imagePdf, prebuiltBin, richTextPdf, signedPdf, textPdf } from './helpers.js';
 
 const engine = hasEngine();
 const opts = { skip: engine ? false : 'built worker/qpdf not present' };
@@ -78,6 +78,45 @@ test('a file that opens without a password stays readable', opts, async () => {
       assert.ok(result.compressedSize < result.originalSize, `${label}: not compressed`);
       const check = spawnSync(qpdf, ['--check', out], { encoding: 'utf8' });
       assert.equal(check.status, 0, `${label}: ${check.stdout}${check.stderr}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a file with its encryption dictionary in the trailer stays readable', opts, async () => {
+  const { spawnSync } = await import('node:child_process');
+  const dir = mkdtempSync(path.join(tmpdir(), 'hyper-enc-inline-'));
+  try {
+    const plain = path.join(dir, 'plain.pdf');
+    const enc = path.join(dir, 'enc.pdf');
+    const out = path.join(dir, 'out.pdf');
+    const qpdf = process.env.HYPER_QPDF ?? prebuiltBin('qpdf');
+    const worker = process.env.HYPER_DRV ?? prebuiltBin('hpdf-worker');
+    const documents: Array<[string, Uint8Array, string]> = [
+      ['rewritten', richTextPdf(), 'disable'],
+      ['appended', signedPdf(), 'generate'],
+    ];
+    for (const [kind, bytes, objectStreams] of documents) {
+      writeFileSync(plain, bytes);
+      for (const args of [['128', '--use-aes=n'], ['128', '--use-aes=y'], ['256']]) {
+        const label = `${kind} ${args.join(' ')}`;
+        const r = spawnSync(qpdf, [
+          '--allow-weak-crypto', '--stream-data=uncompress', `--object-streams=${objectStreams}`,
+          '--encrypt', '', 'owner', ...args, '--', plain, enc,
+        ]);
+        assert.equal(r.status, 0, `${label}: ${r.stderr}`);
+        const pdf = readFileSync(enc, 'latin1');
+        const num = /\/Encrypt (\d+) 0 R/.exec(pdf)?.[1];
+        const dict = new RegExp(`\\n${num} 0 obj\\s*(<<[^]*?>>)\\s*endobj`).exec(pdf)?.[1];
+        assert.ok(dict, `${label}: no encryption dictionary`);
+        writeFileSync(enc, pdf.replace(`/Encrypt ${num} 0 R`, () => `/Encrypt ${dict}`), 'latin1');
+        const run = spawnSync(worker, [enc, out], { encoding: 'utf8' });
+        assert.equal(run.status, 0, `${label}: ${run.stderr}`);
+        assert.equal(spawnSync(qpdf, ['--is-encrypted', out]).status, 0, `${label}: encryption lost`);
+        const check = spawnSync(qpdf, ['--check', '--warning-exit-0', out], { encoding: 'utf8' });
+        assert.equal(check.status, 0, `${label}: ${check.stdout}${check.stderr}`);
+      }
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

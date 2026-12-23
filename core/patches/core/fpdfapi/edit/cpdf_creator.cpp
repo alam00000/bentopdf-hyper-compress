@@ -467,7 +467,7 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage4() {
       return Stage::kInvalid;
     }
   } else {
-    if (!archive_->WriteDWord(document_->GetLastObjNum() + 1) ||
+    if (!archive_->WriteDWord(last_obj_num_ + 1) ||
         !archive_->WriteString(" 0 obj <<")) {
       return Stage::kInvalid;
     }
@@ -523,7 +523,7 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage4() {
 
     uint32_t dwObjNum = encrypt_dict_->GetObjNum();
     if (dwObjNum == 0) {
-      dwObjNum = document_->GetLastObjNum() + 1;
+      dwObjNum = last_obj_num_;
     }
     if (!archive_->WriteString(" ") || !archive_->WriteDWord(dwObjNum) ||
         !archive_->WriteString(" 0 R ")) {

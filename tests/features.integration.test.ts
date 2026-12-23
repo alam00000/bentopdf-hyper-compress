@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { compress, type CompressInput } from '../sdk/node/engine.js';
 import {
   hasEngine,
@@ -10,6 +11,7 @@ import {
   textPdf,
   imagePdf,
   richTextPdf,
+  preciseTextPdf,
   pdfaPdf,
   featurePdf,
   monoScanPdf,
@@ -42,6 +44,9 @@ async function run(bytes: Uint8Array, input: RunOptions) {
 }
 
 const has = (bytes: Uint8Array, marker: string): boolean => countMarker(bytes, marker) > 0;
+
+const failset = (name: string): Buffer =>
+  readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'tests', 'regression', 'failset', name));
 
 test('linearize writes a linearized file', opts, async () => {
   const { output } = await run(richTextPdf(), { preset: 'medium', options: { linearize: true } });
@@ -231,4 +236,24 @@ test('maxDpiMono downsamples 1-bit images and keeps them 1-bit', needsNewWorker,
 test('speed fast never tries JPEG 2000', needsNewWorker, async () => {
   const { output } = await run(imagePdf(), { preset: 'medium', options: { preferJpx: true, speed: 'fast' } });
   assert.ok(!has(output, '/JPXDecode'));
+});
+
+test('contentPrecision rounds drawing coordinates but keeps text positions exact', needsNewWorker, async () => {
+  const { expanded } = await run(preciseTextPdf(), { preset: 'medium' });
+  const body = new TextDecoder('latin1').decode(expanded);
+  for (const exact of ['1.0000012 0 0 1.0000012 0 0 cm', '10.6666667 Tf', '.0123456 Tc', '40.1234567 700.7654321 Tm', '6.6512756 0 Td', '4.0722656 0 Td', '-12.3456789']) {
+    assert.ok(body.includes(exact), exact);
+  }
+  assert.ok(body.includes('40.1235 700.765 300 2 re'), 'the rectangle is rounded');
+});
+
+test('font subsetting keeps the glyphs of a pressed button', needsNewWorker, async () => {
+  const source = failset('pressed-button-text.pdf').toString('latin1');
+  const fontSize = async (pdf: string): Promise<number> => {
+    const { expanded } = await run(Buffer.from(pdf, 'latin1'), { preset: 'lossless' });
+    return Number(/\/Length1 (\d+)/.exec(new TextDecoder('latin1').decode(expanded))?.[1]);
+  };
+  const pressed = await fontSize(source);
+  const unpressed = await fontSize(source.replace('/AP << /D ', '/AP << /X '));
+  assert.ok(pressed > unpressed, `${pressed} > ${unpressed}`);
 });

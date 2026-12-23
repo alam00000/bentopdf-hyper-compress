@@ -614,6 +614,7 @@ class HyperFontOptimize {
 
     if (opts_.font_subset) {
       changes += SubsetEmbeddedFonts();
+      changes += SubsetType3Fonts();
     }
     if (opts_.font_dedup_dicts) {
       changes += DedupFontDicts();
@@ -916,6 +917,19 @@ class HyperFontOptimize {
       if (!text_obj) return;
       RetainPtr<CPDF_Font> font = text_obj->GetFont();
       if (!font) return;
+      if (font->AsType3Font()) {
+        const uint32_t t3 = font->GetFontDict()->GetObjNum();
+        if (t3 == 0) {
+          type3_census_unsafe_ = true;
+          return;
+        }
+        auto& codes = type3_codes_[t3];
+        for (uint32_t cc : text_obj->GetCharCodes()) {
+          if (cc != CPDF_Font::kInvalidCharCode)
+            codes.insert(cc);
+        }
+        return;
+      }
       FontFileKind kind = kFontFile2_TT;
       const uint32_t fontfile_objnum =
           ResolveSubsettableFontFile(font->GetFontDict().Get(), &kind);
@@ -1007,27 +1021,35 @@ class HyperFontOptimize {
           RetainPtr<CPDF_Dictionary> ap = annot->GetMutableDictFor("AP");
           if (!ap) continue;
 
-          RetainPtr<CPDF_Stream> n_stream = ap->GetMutableStreamFor("N");
-          if (n_stream) {
-            walk_ap_stream(std::move(n_stream));
-            continue;
-          }
-          RetainPtr<CPDF_Dictionary> n_states = ap->GetMutableDictFor("N");
-          if (!n_states) continue;
-          std::vector<ByteString> state_keys;
-          {
-            CPDF_DictionaryLocker locker(n_states);
-            for (const auto& it : locker) {
-              state_keys.push_back(it.first);
+          for (const char* kind : {"N", "D", "R"}) {
+            RetainPtr<CPDF_Stream> stream = ap->GetMutableStreamFor(kind);
+            if (stream) {
+              walk_ap_stream(std::move(stream));
+              continue;
             }
-          }
-          for (const ByteString& k : state_keys) {
-            walk_ap_stream(n_states->GetMutableStreamFor(k.AsStringView()));
+            RetainPtr<CPDF_Dictionary> states = ap->GetMutableDictFor(kind);
+            if (!states)
+              continue;
+            std::vector<ByteString> state_keys;
+            {
+              CPDF_DictionaryLocker locker(states);
+              for (const auto& it : locker) {
+                state_keys.push_back(it.first);
+              }
+            }
+            for (const ByteString& k : state_keys) {
+              walk_ap_stream(states->GetMutableStreamFor(k.AsStringView()));
+            }
           }
         }
       }
     }
 
+    bool hidden_text_unmapped = false;
+    for (uint32_t f : FontFilesShownOutsideCensus(&hidden_text_unmapped))
+      census_unreliable_fontfiles.insert(f);
+    if (hidden_text_unmapped)
+      glyphs_per_fontfile.clear();
     for (uint32_t bad : census_unreliable_fontfiles) {
       glyphs_per_fontfile.erase(bad);
       if (getenv("HYPER_FONT_DEBUG")) {
@@ -1232,6 +1254,20 @@ class HyperFontOptimize {
     }
   }
 
+  static void DropUnusedTables(hb_subset_input_t* input) {
+    hb_set_t* drop = hb_subset_input_set(input, HB_SUBSET_SETS_DROP_TABLE_TAG);
+    for (hb_tag_t tag : {HB_TAG('n', 'a', 'm', 'e'), HB_TAG('O', 'S', '/', '2'),
+                         HB_TAG('G', 'P', 'O', 'S'), HB_TAG('G', 'S', 'U', 'B'),
+                         HB_TAG('G', 'D', 'E', 'F'), HB_TAG('k', 'e', 'r', 'n'),
+                         HB_TAG('h', 'd', 'm', 'x'), HB_TAG('V', 'D', 'M', 'X'),
+                         HB_TAG('L', 'T', 'S', 'H'), HB_TAG('P', 'C', 'L', 'T'),
+                         HB_TAG('D', 'S', 'I', 'G'), HB_TAG('J', 'S', 'T', 'F'),
+                         HB_TAG('B', 'A', 'S', 'E'), HB_TAG('M', 'A', 'T', 'H'),
+                         HB_TAG('m', 'e', 't', 'a')}) {
+      hb_set_add(drop, tag);
+    }
+  }
+
   static DataVector<uint8_t> SubsetFontProgramCompactCid(
       pdfium::span<const uint8_t> orig,
       const std::unordered_set<uint32_t>& glyphs,
@@ -1255,6 +1291,7 @@ class HyperFontOptimize {
       return {};
     }
     hb_subset_input_set_flags(input, HB_SUBSET_FLAGS_NOTDEF_OUTLINE);
+    DropUnusedTables(input);
     hb_set_t* keep = hb_subset_input_glyph_set(input);
     hb_set_add(keep, 0);
     for (uint32_t gid : glyphs)
@@ -1369,10 +1406,11 @@ class HyperFontOptimize {
           const uint32_t og = (uint32_t(old_map[cid * 2]) << 8) |
                               old_map[cid * 2 + 1];
           if (og && old_to_new.count(og)) {
-            max_cid = std::max(max_cid, static_cast<uint32_t>(cid));
             any = true;
           }
         }
+        if (n_cids > 0)
+          max_cid = static_cast<uint32_t>(n_cids - 1);
       }
       if (!any)
         return false;
@@ -1490,10 +1528,24 @@ class HyperFontOptimize {
     return u16(static_cast<size_t>(charstrings_off));
   }
 
+  static FontFileKind SniffFontFileKind(pdfium::span<const uint8_t> data,
+                                        FontFileKind declared) {
+    if (data.size() < 12)
+      return declared;
+    const uint32_t tag = (uint32_t(data[0]) << 24) | (uint32_t(data[1]) << 16) |
+                         (uint32_t(data[2]) << 8) | data[3];
+    if (tag == 0x00010000 || tag == 0x74727565)
+      return kFontFile2_TT;
+    if (tag == 0x4F54544F)
+      return kFontFile3_OpenType;
+    return declared;
+  }
+
   static DataVector<uint8_t> SubsetFontProgram(
       pdfium::span<const uint8_t> orig,
       const std::unordered_set<uint32_t>& glyphs,
-      FontFileKind kind) {
+      FontFileKind declared_kind) {
+    const FontFileKind kind = SniffFontFileKind(orig, declared_kind);
 
     hb_blob_t* in_blob = nullptr;
     hb_face_t* in_face = nullptr;
@@ -1535,6 +1587,12 @@ class HyperFontOptimize {
     hb_subset_input_set_flags(
         input, HB_SUBSET_FLAGS_RETAIN_GIDS | HB_SUBSET_FLAGS_GLYPH_NAMES |
                    HB_SUBSET_FLAGS_NOTDEF_OUTLINE);
+    if (kind == kFontFile2_TT)
+      DropUnusedTables(input);
+    if (kind == kFontFile2_TT && HasSymbolCmap(orig)) {
+      hb_set_add(hb_subset_input_set(input, HB_SUBSET_SETS_NO_SUBSET_TABLE_TAG),
+                 HB_TAG('c', 'm', 'a', 'p'));
+    }
     hb_set_t* keep = hb_subset_input_glyph_set(input);
     hb_set_add(keep, 0);
     for (uint32_t gid : glyphs) hb_set_add(keep, gid);
@@ -1855,6 +1913,25 @@ class HyperFontOptimize {
     return DataVector<uint8_t>(out.begin(), out.end());
   }
 
+  static bool HasSymbolCmap(pdfium::span<const uint8_t> font) {
+    std::vector<SfntTbl> tables;
+    if (!ReadSfntDir(font, &tables))
+      return false;
+    pdfium::span<const uint8_t> cmap =
+        FindTable(font, tables, HB_TAG('c', 'm', 'a', 'p'));
+    if (cmap.size() < 4)
+      return false;
+    const uint16_t n = Rd16(cmap, 2);
+    for (uint16_t i = 0; i < n; ++i) {
+      const size_t rec = 4 + static_cast<size_t>(i) * 8;
+      if (rec + 8 > cmap.size())
+        return false;
+      if (Rd16(cmap, rec) == 3 && Rd16(cmap, rec + 2) == 0)
+        return true;
+    }
+    return false;
+  }
+
   static DataVector<uint8_t> EnsureTrueTypeUnicodeCmap(
       DataVector<uint8_t> subset, pdfium::span<const uint8_t> orig,
       const std::unordered_set<uint32_t>& keep_gids) {
@@ -1867,6 +1944,8 @@ class HyperFontOptimize {
     if (!sub_cmap.empty() && FindUnicodeSubtable(sub_cmap) != SIZE_MAX) {
       return subset;
     }
+    if (HasSymbolCmap(sub_span))
+      return subset;
 
     std::vector<SfntTbl> orig_tbls;
     if (!ReadSfntDir(orig, &orig_tbls)) return {};
@@ -1978,6 +2057,140 @@ class HyperFontOptimize {
     return 0;
   }
 
+  bool ContentShowsText(const CPDF_Stream* st,
+                        const CPDF_Dictionary* inherited_res,
+                        int depth,
+                        std::set<const CPDF_Object*>* seen) const {
+    if (!st || depth > 8 || !seen->insert(st).second)
+      return false;
+    auto acc = pdfium::MakeRetain<CPDF_StreamAcc>(pdfium::WrapRetain(st));
+    acc->LoadAllDataFiltered();
+    const ByteString text(ByteStringView(acc->GetSpan()));
+    if (acc->GetSpan().empty() && st->GetRawSize() > 0)
+      return true;
+    if (text.Find("Tf").has_value() || text.Find("BT").has_value())
+      return true;
+    RetainPtr<const CPDF_Dictionary> d = st->GetDict();
+    RetainPtr<const CPDF_Dictionary> res =
+        d ? d->GetDictFor("Resources") : nullptr;
+    if (!res)
+      res = pdfium::WrapRetain(inherited_res);
+    RetainPtr<const CPDF_Dictionary> xo =
+        res ? res->GetDictFor("XObject") : nullptr;
+    if (!xo)
+      return false;
+    CPDF_DictionaryLocker locker(xo);
+    for (const auto& it : locker) {
+      RetainPtr<const CPDF_Object> o =
+          it.second ? it.second->GetDirect() : nullptr;
+      const CPDF_Stream* f = o ? o->AsStream() : nullptr;
+      if (f && f->GetDict() && f->GetDict()->GetNameFor("Subtype") == "Form" &&
+          ContentShowsText(f, res.Get(), depth + 1, seen))
+        return true;
+    }
+    return false;
+  }
+
+  void FontFilesOf(const CPDF_Dictionary* res,
+                   std::unordered_set<uint32_t>* out,
+                   int depth,
+                   std::set<const CPDF_Object*>* seen) const {
+    if (!res || depth > 8 || !seen->insert(res).second)
+      return;
+    if (RetainPtr<const CPDF_Dictionary> fonts = res->GetDictFor("Font")) {
+      CPDF_DictionaryLocker locker(fonts);
+      for (const auto& it : locker) {
+        RetainPtr<const CPDF_Object> o =
+            it.second ? it.second->GetDirect() : nullptr;
+        FontFileKind kind = kFontFile2_TT;
+        if (const CPDF_Dictionary* f = o ? o->AsDictionary() : nullptr) {
+          if (uint32_t ff = ResolveSubsettableFontFile(f, &kind))
+            out->insert(ff);
+        }
+      }
+    }
+    if (RetainPtr<const CPDF_Dictionary> xo = res->GetDictFor("XObject")) {
+      CPDF_DictionaryLocker locker(xo);
+      for (const auto& it : locker) {
+        RetainPtr<const CPDF_Object> o =
+            it.second ? it.second->GetDirect() : nullptr;
+        const CPDF_Stream* f = o ? o->AsStream() : nullptr;
+        if (f && f->GetDict())
+          FontFilesOf(f->GetDict()->GetDictFor("Resources").Get(), out,
+                      depth + 1, seen);
+      }
+    }
+  }
+
+  std::unordered_set<uint32_t> FontFilesShownOutsideCensus(bool* unmapped) {
+    std::unordered_set<uint32_t> out;
+    std::set<const CPDF_Object*> res_seen;
+    auto hidden = [&](const CPDF_Stream* content,
+                      const CPDF_Dictionary* own_res) {
+      std::set<const CPDF_Object*> seen;
+      if (!ContentShowsText(content, own_res, 0, &seen))
+        return;
+      type3_census_unsafe_ = true;
+      if (!own_res) {
+        *unmapped = true;
+        return;
+      }
+      FontFilesOf(own_res, &out, 0, &res_seen);
+    };
+    std::function<void(const CPDF_Dictionary*, int)> scan_dict =
+        [&](const CPDF_Dictionary* d, int depth) {
+          if (!d || depth > 4)
+            return;
+          if (RetainPtr<const CPDF_Array> gs_font = d->GetArrayFor("Font")) {
+            type3_census_unsafe_ = true;
+            RetainPtr<const CPDF_Dictionary> f = gs_font->GetDictAt(0);
+            FontFileKind kind = kFontFile2_TT;
+            if (uint32_t ff =
+                    f ? ResolveSubsettableFontFile(f.Get(), &kind) : 0)
+              out.insert(ff);
+          }
+          if (RetainPtr<const CPDF_Dictionary> sm = d->GetDictFor("SMask")) {
+            RetainPtr<const CPDF_Stream> g = sm->GetStreamFor("G");
+            if (g && g->GetDict())
+              hidden(g.Get(), g->GetDict()->GetDictFor("Resources").Get());
+          }
+          CPDF_DictionaryLocker locker(d);
+          for (const auto& it : locker) {
+            const CPDF_Dictionary* sub =
+                it.second ? it.second->AsDictionary() : nullptr;
+            if (sub)
+              scan_dict(sub, depth + 1);
+          }
+        };
+    const uint32_t last = doc_->GetLastObjNum();
+    for (uint32_t i = 1; i <= last; ++i) {
+      RetainPtr<const CPDF_Object> obj = doc_->GetIndirectObject(i);
+      if (!obj)
+        continue;
+      const CPDF_Stream* st = obj->AsStream();
+      RetainPtr<const CPDF_Dictionary> d =
+          st ? st->GetDict() : pdfium::WrapRetain(obj->AsDictionary());
+      if (!d)
+        continue;
+      if (st && d->GetIntegerFor("PatternType") == 1)
+        hidden(st, d->GetDictFor("Resources").Get());
+      if (d->GetNameFor("Subtype") == "Type3") {
+        RetainPtr<const CPDF_Dictionary> procs = d->GetDictFor("CharProcs");
+        if (procs) {
+          CPDF_DictionaryLocker locker(procs);
+          for (const auto& it : locker) {
+            RetainPtr<const CPDF_Object> po =
+                it.second ? it.second->GetDirect() : nullptr;
+            if (const CPDF_Stream* ps = po ? po->AsStream() : nullptr)
+              hidden(ps, d->GetDictFor("Resources").Get());
+          }
+        }
+      }
+      scan_dict(d.Get(), 0);
+    }
+    return out;
+  }
+
   template <typename Fn>
   void WalkAllFontDescriptors(Fn fn) {
     std::unordered_set<uint32_t> visited;
@@ -2074,10 +2287,89 @@ class HyperFontOptimize {
     }
   }
 
+  std::set<uint32_t> AcroFormFontObjnums() const {
+    std::set<uint32_t> out;
+    const CPDF_Dictionary* root = doc_->GetRoot();
+    RetainPtr<const CPDF_Dictionary> acro =
+        root ? root->GetDictFor("AcroForm") : nullptr;
+    RetainPtr<const CPDF_Dictionary> dr =
+        acro ? acro->GetDictFor("DR") : nullptr;
+    RetainPtr<const CPDF_Dictionary> fonts =
+        dr ? dr->GetDictFor("Font") : nullptr;
+    if (!fonts)
+      return out;
+    CPDF_DictionaryLocker locker(fonts);
+    for (const auto& it : locker) {
+      if (it.second && it.second->IsReference())
+        out.insert(it.second->AsReference()->GetRefObjNum());
+    }
+    return out;
+  }
+
+  int SubsetType3Fonts() {
+    if (type3_census_unsafe_ || type3_codes_.empty())
+      return 0;
+    const std::set<uint32_t> form_fonts = AcroFormFontObjnums();
+    int changed = 0;
+    for (const auto& kv : type3_codes_) {
+      if (form_fonts.count(kv.first))
+        continue;
+      RetainPtr<CPDF_Dictionary> font =
+          ToDictionary(doc_->GetOrParseIndirectObject(kv.first));
+      if (!font || font->GetNameFor("Subtype") != "Type3")
+        continue;
+      RetainPtr<CPDF_Dictionary> procs = font->GetMutableDictFor("CharProcs");
+      RetainPtr<const CPDF_Dictionary> enc = font->GetDictFor("Encoding");
+      RetainPtr<const CPDF_Array> diffs =
+          enc ? enc->GetArrayFor("Differences") : nullptr;
+      if (!procs || !diffs)
+        continue;
+      std::map<uint32_t, ByteString> names;
+      uint32_t code = 0;
+      for (size_t i = 0; i < diffs->size(); ++i) {
+        RetainPtr<const CPDF_Object> el = diffs->GetDirectObjectAt(i);
+        if (!el)
+          continue;
+        if (el->IsNumber()) {
+          code = static_cast<uint32_t>(el->GetInteger());
+        } else if (el->IsName()) {
+          names[code++] = el->GetString();
+        }
+      }
+      std::set<ByteString> keep = {".notdef"};
+      bool complete = true;
+      for (uint32_t cc : kv.second) {
+        auto it = names.find(cc);
+        if (it == names.end()) {
+          complete = false;
+          break;
+        }
+        keep.insert(it->second);
+      }
+      if (!complete)
+        continue;
+      std::vector<ByteString> drop;
+      {
+        CPDF_DictionaryLocker locker(procs);
+        for (const auto& it : locker) {
+          if (!keep.count(it.first))
+            drop.push_back(it.first);
+        }
+      }
+      for (const ByteString& name : drop)
+        procs->RemoveFor(name.AsStringView());
+      if (!drop.empty())
+        ++changed;
+    }
+    return changed;
+  }
+
   CPDF_Document* doc_;
   const CompressOptions& opts_;
 
   std::unordered_set<uint32_t> lifted_cff_objnums_;
+  std::map<uint32_t, std::set<uint32_t>> type3_codes_;
+  bool type3_census_unsafe_ = false;
 };
 
 static RetainPtr<CPDF_Object> HyperIndexedBaseColorSpace(
@@ -3302,7 +3594,8 @@ bool HyperImageSourceIsRawRecompressible(const RetainPtr<CPDF_Image>& image) {
   if (!d)
     return false;
 
-  if (d->GetIntegerFor("BitsPerComponent", 0) != 8)
+  const int bpc = d->GetIntegerFor("BitsPerComponent", 0);
+  if (bpc != 8 && bpc != 16)
     return false;
   if (d->GetBooleanFor("ImageMask", false))
     return false;
@@ -3651,6 +3944,7 @@ class HyperImageRewrite {
     ResolveAllJpx();
 
     FinaliseJbig2Batch();
+    RestoreCalibratedSpaces();
     return rewrites;
   }
 
@@ -4230,10 +4524,12 @@ class HyperImageRewrite {
     return HyperEmitLosslessFlate(image, bm, gray);
   }
 
-  RetainPtr<const CPDF_Object> HyperResampleSMask(
-      const CPDF_Object* smask_ref,
-      int base_src_w, int base_src_h,
-      int base_target_w, int base_target_h) {
+  RetainPtr<const CPDF_Object> HyperResampleSMask(const CPDF_Object* smask_ref,
+                                                  int base_src_w,
+                                                  int base_src_h,
+                                                  int base_target_w,
+                                                  int base_target_h,
+                                                  bool same_size = false) {
     if (!smask_ref || !smask_ref->IsReference() || base_src_w < 1 ||
         base_src_h < 1)
       return nullptr;
@@ -4259,7 +4555,7 @@ class HyperImageRewrite {
     const int th = std::max(
         1, static_cast<int>(std::lround(static_cast<double>(mh) *
                                         base_target_h / base_src_h)));
-    if (tw >= mw || th >= mh)
+    if (same_size ? (tw != mw || th != mh) : (tw >= mw || th >= mh))
       return nullptr;
 
     auto tmp_img = pdfium::MakeRetain<CPDF_Image>(
@@ -4274,7 +4570,9 @@ class HyperImageRewrite {
     if (realized->GetBPP() != 8)
       return nullptr;
     RetainPtr<CFX_DIBitmap> scaled =
-        realized->StretchTo(tw, th, FXDIB_ResampleOptions(), nullptr);
+        same_size
+            ? realized
+            : realized->StretchTo(tw, th, FXDIB_ResampleOptions(), nullptr);
     if (!scaled || scaled->GetBPP() != 8)
       return nullptr;
 
@@ -4289,7 +4587,9 @@ class HyperImageRewrite {
     const size_t orig_stored = mstream->GetRawSize();
     uint8_t* jbuf = nullptr;
     size_t jlen = 0;
-    const int q = opts_.image_quality > 0 ? opts_.image_quality : 75;
+    int q = opts_.image_quality > 0 ? opts_.image_quality : 75;
+    if (same_size)
+      q = std::max(q, 75);
 
     DataVector<uint8_t> flate;
     auto deflate_mask = [&flate, &raw] {
@@ -4306,7 +4606,8 @@ class HyperImageRewrite {
                                         0, &jbuf, &jlen);
     if (flate_thread.joinable()) flate_thread.join();
     const bool use_jpeg = jok && jbuf && jlen > 0 &&
-                          (flate.empty() || jlen < flate.size());
+                          (flate.empty() || (same_size ? jlen * 2 < flate.size()
+                                                       : jlen < flate.size()));
     DataVector<uint8_t> payload;
     if (use_jpeg) {
       payload.assign(jbuf, jbuf + jlen);
@@ -4401,6 +4702,26 @@ class HyperImageRewrite {
     const bool wants_gray_early =
         opts_.image_grayscale != 0 ||
         opts_.image_color_target == HYPERC_COLOR_TARGET_GRAY;
+
+    bool calibrated = false;
+    {
+      RetainPtr<const CPDF_Object> cs =
+          img_dict ? img_dict->GetDirectObjectFor("ColorSpace") : nullptr;
+      ByteString family;
+      if (cs && cs->IsName()) {
+        family = cs->GetString();
+      } else if (const CPDF_Array* arr = cs ? cs->AsArray() : nullptr) {
+        RetainPtr<const CPDF_Object> head = arr->GetDirectObjectAt(0);
+        if (head && head->IsName())
+          family = head->GetString();
+      }
+      if (family == "Lab")
+        return false;
+      if (family == "CalRGB" || family == "CalGray") {
+        calibrated = true;
+        calibrated_spaces_.try_emplace(image_objnum, cs->Clone());
+      }
+    }
 
     RetainPtr<const CPDF_Object> preserved_smask_ref;
     RetainPtr<const CPDF_Object> preserved_mask_ref;
@@ -4793,6 +5114,14 @@ class HyperImageRewrite {
               target_w, target_h)) {
         preserved_smask_ref = std::move(resampled);
       }
+    } else if (!needs_resize && !was_clipped && preserved_smask_ref &&
+               opts_.image_quality > 0 &&
+               opts_.image_encoding == HYPERC_IMAGE_ENCODING_AUTO) {
+      if (RetainPtr<const CPDF_Object> stored = HyperResampleSMask(
+              preserved_smask_ref.Get(), src_w * reduce, src_h * reduce,
+              src_w * reduce, src_h * reduce, true)) {
+        preserved_smask_ref = std::move(stored);
+      }
     }
     if (needs_grayscale) {
 
@@ -4957,7 +5286,7 @@ class HyperImageRewrite {
         }
 
         std::unique_ptr<HyperJpxAsync> jpx_job;
-        if (opts_.image_prefer_jpx)
+        if (opts_.image_prefer_jpx && !calibrated)
           jpx_job = std::make_unique<HyperJpxAsync>(final_bitmap,
                                                     opts_.image_quality, threads);
         emitted = HyperEmitJpeg(doc_, image, final_bitmap, opts_.image_quality,
@@ -5021,6 +5350,77 @@ class HyperImageRewrite {
     RetainPtr<const CPDF_Object> mask;
   };
   std::deque<PendingJpx> pending_jpx_;
+
+  std::map<uint32_t, RetainPtr<CPDF_Object>> calibrated_spaces_;
+
+  RetainPtr<CPDF_Array> CalRgbForCalGray(const CPDF_Array* cal_gray) {
+    RetainPtr<const CPDF_Dictionary> params =
+        cal_gray->size() > 1 ? cal_gray->GetDictAt(1) : nullptr;
+    RetainPtr<const CPDF_Array> wp =
+        params ? params->GetArrayFor("WhitePoint") : nullptr;
+    if (!wp || wp->size() != 3)
+      return nullptr;
+    const float gamma =
+        params->KeyExist("Gamma") ? params->GetFloatFor("Gamma") : 1.0f;
+    auto out = doc_->New<CPDF_Array>();
+    out->AppendNew<CPDF_Name>("CalRGB");
+    auto d = out->AppendNew<CPDF_Dictionary>();
+    d->SetFor("WhitePoint", wp->Clone());
+    if (RetainPtr<const CPDF_Array> bp = params->GetArrayFor("BlackPoint"))
+      d->SetFor("BlackPoint", bp->Clone());
+    auto g = d->SetNewFor<CPDF_Array>("Gamma");
+    for (int i = 0; i < 3; ++i)
+      g->AppendNew<CPDF_Number>(gamma);
+    static constexpr float kGrayShare[3][3] = {
+        {0.4339f, 0.2126f, 0.0177f},
+        {0.3762f, 0.7152f, 0.1095f},
+        {0.1899f, 0.0722f, 0.8728f},
+    };
+    auto m = d->SetNewFor<CPDF_Array>("Matrix");
+    for (const auto& component : kGrayShare)
+      for (int row = 0; row < 3; ++row)
+        m->AppendNew<CPDF_Number>(wp->GetFloatAt(row) * component[row]);
+    return out;
+  }
+
+  void RestoreCalibratedSpaces() {
+    for (auto& kv : calibrated_spaces_) {
+      RetainPtr<CPDF_Object> obj = doc_->GetOrParseIndirectObject(kv.first);
+      CPDF_Stream* st = obj ? obj->AsMutableStream() : nullptr;
+      RetainPtr<CPDF_Dictionary> d = st ? st->GetMutableDict() : nullptr;
+      if (!d)
+        continue;
+      const CPDF_Array* orig = kv.second->AsArray();
+      if (!orig || orig->size() < 1)
+        continue;
+      const bool cal_rgb = orig->GetByteStringAt(0) == "CalRGB";
+      auto replacement =
+          [&](const ByteString& device) -> RetainPtr<CPDF_Object> {
+        if (cal_rgb)
+          return device == "DeviceRGB" ? kv.second->Clone() : nullptr;
+        if (device == "DeviceGray")
+          return kv.second->Clone();
+        if (device == "DeviceRGB")
+          return CalRgbForCalGray(orig);
+        return nullptr;
+      };
+      RetainPtr<CPDF_Object> cs = d->GetMutableDirectObjectFor("ColorSpace");
+      if (!cs)
+        continue;
+      if (cs->IsName()) {
+        if (RetainPtr<CPDF_Object> r = replacement(cs->GetString()))
+          d->SetFor("ColorSpace", std::move(r));
+      } else if (CPDF_Array* arr = cs->AsMutableArray()) {
+        if (arr->size() >= 2 && arr->GetByteStringAt(0) == "Indexed") {
+          RetainPtr<const CPDF_Object> base = arr->GetDirectObjectAt(1);
+          if (base && base->IsName()) {
+            if (RetainPtr<CPDF_Object> r = replacement(base->GetString()))
+              arr->SetAt(1, std::move(r));
+          }
+        }
+      }
+    }
+  }
 
   static constexpr size_t kMaxPendingJpx = 2;
 
@@ -7159,6 +7559,7 @@ class HyperObjectDedup {
     int total = 0;
     if (opts_.optimize_resources) {
       total += DedupResources();
+      total += PruneUndrawnResources();
     }
     if (opts_.dedup_objects) {
       total += DedupAllIndirectObjects();
@@ -7167,6 +7568,230 @@ class HyperObjectDedup {
   }
 
  private:
+  static RetainPtr<CPDF_Dictionary> PageResourcesOf(CPDF_Dictionary* page) {
+    CPDF_Dictionary* node = page;
+    for (int i = 0; node && i < 32; ++i) {
+      if (RetainPtr<CPDF_Dictionary> res = node->GetMutableDictFor("Resources"))
+        return res;
+      node = node->GetMutableDictFor("Parent").Get();
+    }
+    return nullptr;
+  }
+
+  struct DrawingText {
+    std::string text;
+    bool unreadable = false;
+    std::set<const CPDF_Object*> visited;
+    std::set<const CPDF_Dictionary*> nested_maps;
+  };
+
+  static void AppendStreamText(const CPDF_Stream* stream, DrawingText* out) {
+    auto acc = pdfium::MakeRetain<CPDF_StreamAcc>(pdfium::WrapRetain(stream));
+    acc->LoadAllDataFiltered();
+    pdfium::span<const uint8_t> data = acc->GetSpan();
+    if (data.empty() && stream->GetRawSize() > 0)
+      out->unreadable = true;
+    out->text.append(reinterpret_cast<const char*>(data.data()), data.size());
+    out->text.push_back('\n');
+  }
+
+  static void AppendResourcesText(const CPDF_Dictionary* res,
+                                  DrawingText* out,
+                                  int depth) {
+    if (!res || depth > 16)
+      return;
+    if (depth > 0) {
+      CPDF_DictionaryLocker locker(res);
+      for (const auto& it : locker) {
+        RetainPtr<const CPDF_Object> o =
+            it.second ? it.second->GetDirect() : nullptr;
+        if (const CPDF_Dictionary* map = o ? o->AsDictionary() : nullptr)
+          out->nested_maps.insert(map);
+      }
+    }
+    if (!out->visited.insert(res).second)
+      return;
+    if (RetainPtr<const CPDF_Dictionary> xobjects =
+            res->GetDictFor("XObject")) {
+      CPDF_DictionaryLocker locker(xobjects);
+      for (const auto& it : locker) {
+        RetainPtr<const CPDF_Object> o =
+            it.second ? it.second->GetDirect() : nullptr;
+        const CPDF_Stream* st = o ? o->AsStream() : nullptr;
+        if (st && st->GetDict() &&
+            st->GetDict()->GetNameFor("Subtype") == "Form")
+          AppendDrawingText(st, out, depth + 1);
+      }
+    }
+    if (RetainPtr<const CPDF_Dictionary> patterns =
+            res->GetDictFor("Pattern")) {
+      CPDF_DictionaryLocker locker(patterns);
+      for (const auto& it : locker) {
+        RetainPtr<const CPDF_Object> o =
+            it.second ? it.second->GetDirect() : nullptr;
+        if (o && o->AsStream())
+          AppendDrawingText(o.Get(), out, depth + 1);
+      }
+    }
+    if (RetainPtr<const CPDF_Dictionary> fonts = res->GetDictFor("Font")) {
+      CPDF_DictionaryLocker locker(fonts);
+      for (const auto& it : locker) {
+        RetainPtr<const CPDF_Object> o =
+            it.second ? it.second->GetDirect() : nullptr;
+        const CPDF_Dictionary* font = o ? o->AsDictionary() : nullptr;
+        if (!font || font->GetNameFor("Subtype") != "Type3")
+          continue;
+        if (RetainPtr<const CPDF_Dictionary> procs =
+                font->GetDictFor("CharProcs"))
+          AppendDrawingText(procs.Get(), out, depth + 1);
+        AppendResourcesText(font->GetDictFor("Resources").Get(), out,
+                            depth + 1);
+      }
+    }
+    if (RetainPtr<const CPDF_Dictionary> states = res->GetDictFor("ExtGState"))
+      AppendDrawingText(states.Get(), out, depth + 1);
+  }
+
+  static void AppendDrawingText(const CPDF_Object* obj,
+                                DrawingText* out,
+                                int depth) {
+    if (!obj || depth > 16)
+      return;
+    RetainPtr<const CPDF_Object> direct = obj->GetDirect();
+    if (!direct || !out->visited.insert(direct.Get()).second)
+      return;
+    if (const CPDF_Stream* st = direct->AsStream()) {
+      AppendStreamText(st, out);
+      if (RetainPtr<const CPDF_Dictionary> d = st->GetDict())
+        AppendResourcesText(d->GetDictFor("Resources").Get(), out, depth + 1);
+    } else if (const CPDF_Array* arr = direct->AsArray()) {
+      CPDF_ArrayLocker locker(arr);
+      for (const auto& el : locker)
+        AppendDrawingText(el.Get(), out, depth + 1);
+    } else if (const CPDF_Dictionary* dict = direct->AsDictionary()) {
+      CPDF_DictionaryLocker locker(dict);
+      for (const auto& it : locker)
+        AppendDrawingText(it.second.Get(), out, depth + 1);
+    }
+  }
+
+  static bool IsNameDelimiter(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+           c == '\0' || c == '/' || c == '[' || c == ']' || c == '(' ||
+           c == ')' || c == '<' || c == '>' || c == '{' || c == '}' || c == '%';
+  }
+
+  static bool HasEscapedName(const std::string& text) {
+    for (size_t i = 0; i < text.size(); ++i) {
+      if (text[i] != '/')
+        continue;
+      for (size_t j = i + 1; j < text.size() && !IsNameDelimiter(text[j]);
+           ++j) {
+        if (text[j] == '#')
+          return true;
+      }
+    }
+    return false;
+  }
+
+  static void CollectNames(const std::string& text,
+                           std::set<std::string>* out) {
+    for (size_t i = 0; i < text.size(); ++i) {
+      if (text[i] != '/')
+        continue;
+      size_t j = i + 1;
+      while (j < text.size() && !IsNameDelimiter(text[j]))
+        ++j;
+      if (j > i + 1)
+        out->insert(text.substr(i + 1, j - i - 1));
+      i = j - 1;
+    }
+  }
+
+  int PruneUndrawnResources() {
+    static const char* const kPrunable[] = {
+        "XObject", "Font", "ExtGState", "ColorSpace", "Pattern", "Shading",
+    };
+    struct MapUse {
+      RetainPtr<CPDF_Dictionary> map;
+      std::set<std::string> names;
+      bool unsafe = false;
+    };
+    std::map<const CPDF_Dictionary*, MapUse> maps;
+    std::set<const CPDF_Dictionary*> nested;
+    const int page_count = doc_->GetPageCount();
+    for (int p = 0; p < page_count; ++p) {
+      RetainPtr<CPDF_Dictionary> page = doc_->GetMutablePageDictionary(p);
+      if (!page)
+        continue;
+      RetainPtr<CPDF_Dictionary> res = PageResourcesOf(page.Get());
+      if (!res)
+        continue;
+      DrawingText dt;
+      AppendDrawingText(page->GetObjectFor("Contents").Get(), &dt, 0);
+      AppendResourcesText(res.Get(), &dt, 0);
+      if (RetainPtr<const CPDF_Array> annots = page->GetArrayFor("Annots")) {
+        CPDF_ArrayLocker locker(annots);
+        for (const auto& a : locker) {
+          RetainPtr<const CPDF_Object> ad = a ? a->GetDirect() : nullptr;
+          const CPDF_Dictionary* annot = ad ? ad->AsDictionary() : nullptr;
+          if (!annot)
+            continue;
+          AppendDrawingText(annot->GetObjectFor("AP").Get(), &dt, 1);
+          dt.text.append(annot->GetByteStringFor("DA").c_str());
+          dt.text.push_back('\n');
+        }
+      }
+      nested.insert(dt.nested_maps.begin(), dt.nested_maps.end());
+      const bool unsafe = dt.unreadable || HasEscapedName(dt.text);
+      std::set<std::string> names;
+      if (!unsafe)
+        CollectNames(dt.text, &names);
+      for (const char* cls : kPrunable) {
+        RetainPtr<CPDF_Dictionary> map = res->GetMutableDictFor(cls);
+        if (!map)
+          continue;
+        MapUse& use = maps[map.Get()];
+        use.map = map;
+        use.unsafe = use.unsafe || unsafe;
+        use.names.insert(names.begin(), names.end());
+      }
+    }
+    if (const CPDF_Dictionary* root = doc_->GetRoot()) {
+      RetainPtr<const CPDF_Dictionary> acro = root->GetDictFor("AcroForm");
+      RetainPtr<const CPDF_Dictionary> form_res =
+          acro ? acro->GetDictFor("DR") : nullptr;
+      if (form_res) {
+        CPDF_DictionaryLocker locker(form_res);
+        for (const auto& it : locker) {
+          RetainPtr<const CPDF_Object> o =
+              it.second ? it.second->GetDirect() : nullptr;
+          if (const CPDF_Dictionary* map = o ? o->AsDictionary() : nullptr)
+            nested.insert(map);
+        }
+      }
+    }
+    int removed = 0;
+    for (auto& kv : maps) {
+      MapUse& use = kv.second;
+      if (use.unsafe || nested.count(kv.first))
+        continue;
+      std::vector<ByteString> keys;
+      {
+        CPDF_DictionaryLocker locker(use.map);
+        for (const auto& it : locker)
+          keys.push_back(it.first);
+      }
+      for (const ByteString& key : keys) {
+        if (use.names.count(key.c_str()) || key == "DefaultGray" ||
+            key == "DefaultRGB" || key == "DefaultCMYK")
+          continue;
+        use.map->RemoveFor(key.AsStringView());
+        ++removed;
+      }
+    }
+    return removed;
+  }
 
   int DedupResources() {
     static const char* const kClasses[] = {
@@ -7253,7 +7878,7 @@ class HyperObjectDedup {
     if (!obj || !obj->IsDictionary()) return false;
     const CPDF_Dictionary* d = obj->AsDictionary();
     ByteString type = d->GetNameFor("Type");
-    if (type == "Page" || type == "Pages" || type == "Catalog")
+    if (type == "Page" || type == "Pages" || type == "Catalog" || type == "OCG")
       return true;
 
     if (type == "Annot")

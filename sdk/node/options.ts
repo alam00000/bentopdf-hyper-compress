@@ -467,7 +467,7 @@ export const HYPER_OPTION_DOCS: Record<keyof HyperCompressOptions, HyperOptionDo
   },
   contentPrecision: {
     group: 'Output format', type: 'number', min: 0, max: 8, default: 0,
-    description: 'Number precision when page content is rewritten compactly. 0 keeps every value exactly. 3 to 8 rounds coordinates to that many significant digits (always keeping at least 3 decimals, so no value moves by more than 0.0005 units) and colours to 3 decimals. Ignored when lossless.',
+    description: 'Number precision when page content is rewritten compactly. 0 keeps every value exactly. 3 to 8 rounds coordinates to that many significant digits (always keeping at least 3 decimals, so no value moves by more than 0.0005 units) and colours to 3 decimals. Text positions and transformation matrices keep every digit. Ignored when lossless.',
   },
   linearize: {
     group: 'Output format', type: 'boolean', default: false,
